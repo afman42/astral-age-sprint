@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import zlib
 
 
 WIDTH, HEIGHT = 360, 640
@@ -614,6 +615,38 @@ def write_movie(path, duration):
         video = make_track(1, duration_ms, video_sizes, video_offsets, deltas, [1] * len(deltas))
         sound = make_track(2, duration_ms, [], audio_offsets, [], audio_chunks)
         output.write(box("moov", mvhd + video + sound))
+    return scene
+
+
+def write_poster(path, planes):
+    """Encode one full-range BT.601 YUV420 still as an RGB PNG, filter zero."""
+    luminance, blue_chroma, red_chroma = planes
+    scanlines = bytearray(HEIGHT * (1 + WIDTH * 3))
+    offset = 0
+    for y in range(HEIGHT):
+        offset += 1  # The already-zero byte selects PNG's None row filter.
+        luma_start = y * STRIDE
+        chroma_start = (y // 2) * (STRIDE // 2)
+        for x in range(WIDTH):
+            value = luminance[luma_start + x]
+            u = blue_chroma[chroma_start + x // 2] - 128
+            v = red_chroma[chroma_start + x // 2] - 128
+            # JPEG planes are full-range YCbCr, so Y has no 16-level offset.
+            red = value + ((91881 * v + 32768) >> 16)
+            green = value - ((22554 * u + 46802 * v + 32768) >> 16)
+            blue = value + ((116130 * u + 32768) >> 16)
+            scanlines[offset] = max(0, min(255, red))
+            scanlines[offset + 1] = max(0, min(255, green))
+            scanlines[offset + 2] = max(0, min(255, blue))
+            offset += 3
+
+    def chunk(kind, payload):
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+
+    header = struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                     + chunk(b"IDAT", zlib.compress(scanlines, 9)) + chunk(b"IEND", b""))
 
 
 def output_path():
@@ -636,8 +669,13 @@ def main():
     preview = os.environ.get("ASTRAL_PREVIEW_SECONDS")
     duration = min(DURATION, max(0.1, float(preview))) if preview else DURATION
     path = output_path()
-    write_movie(path, duration)
+    scene = write_movie(path, duration)
+    poster = path.with_name("entry.png")
+    # The two-second opening frame has the brightest seal pulse, the traveller,
+    # and the opening hook. Use the full timeline even during short previews.
+    write_poster(poster, scene.frame(2, DURATION))
     print(path.resolve())
+    print(poster.resolve())
 
 
 if __name__ == "__main__":
